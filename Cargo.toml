@@ -1,12 +1,15 @@
 [package]
 name = "lenscore"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+description = "Renderer-agnostic, no_std core protocol, target descriptors, animated bounds, and annotation state machine for SpanLane Lens."
 authors = ["SpanLane Contributors"]
 repository = "https://github.com/spanlane/lenscore"
 homepage = "https://github.com/spanlane/lenscore"
 documentation = "https://docs.rs/lenscore"
+keywords = ["ui", "inspector", "devtools", "annotation", "no-std"]
+categories = ["development-tools::debugging", "gui", "no-std"]
 autotests = false
 
 [features]
