@@ -13,8 +13,14 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub enum SurfaceKind {
     BlitzDom,
     WebDom,
+    /// Legacy wire alias retained for `v0.1.1` compatibility; prefer [`Self::CustomSurface`].
     GraphicsUi,
+    /// Legacy wire alias retained for `v0.1.1` compatibility; prefer [`Self::EmbeddedInlay`].
     GraphicsUiInlay,
+    CustomSurface,
+    EmbeddedInlay,
+    #[cfg_attr(feature = "serde", serde(other))]
+    Unknown,
 }
 
 impl SurfaceKind {
@@ -25,6 +31,9 @@ impl SurfaceKind {
             Self::WebDom => "web-dom",
             Self::GraphicsUi => "graphics-ui",
             Self::GraphicsUiInlay => "graphics-ui-inlay",
+            Self::CustomSurface => "custom-surface",
+            Self::EmbeddedInlay => "embedded-inlay",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -549,6 +558,38 @@ impl fmt::Display for SessionStatus {
     }
 }
 
+/// Optional discovery pointer to an external host-control endpoint associated with
+/// a Lens inspection session (for example, a native IPC bridge or CDP endpoint).
+///
+/// Lens itself does not synthesize user input; callers that need input synthesis
+/// connect to the external endpoint advertised here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+pub struct ControlEndpoint {
+    pub kind: String,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub address: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub instance_id: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub renderer: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub pid: Option<u32>,
+}
+
 /// Metadata for a Lens inspection session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -566,6 +607,16 @@ pub struct Session {
     pub status: SessionStatus,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub capabilities: Vec<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub control_endpoint: Option<ControlEndpoint>,
 }
 
 /// Versioned, sequenced wire envelope carrying a [`LensEvent`].

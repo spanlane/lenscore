@@ -3,10 +3,14 @@ use std::collections::BTreeMap;
 use lenscore::{
     AnimatedBounds, AnimatedBoundsConfig, Annotation, AnnotationIntent, AnnotationSeverity,
     AnnotationStatus, BASELINE_FRAME_DURATION_MS, BorderRadii, CONVERGENCE_THRESHOLD_PX,
-    DEFAULT_LERP_FACTOR, LensError, LensEvent, LensEventEnvelope, MAX_FRAME_DELTA_MS,
-    MIN_FRAME_DELTA_MS, MessageRole, OUTSET_PADDING_PX, PROTOCOL_VERSION, Rect, Session,
-    SessionStatus, SourceLocation, SurfaceKind, TargetDescriptor, ThreadMessage, exp_f64,
-    frame_normalized_alpha, ln_f64,
+    DEFAULT_LERP_FACTOR, LensCommandError, LensCommandErrorCode, LensError, MAX_FRAME_DELTA_MS,
+    MIN_FRAME_DELTA_MS, MessageRole, OUTSET_PADDING_PX, PROTOCOL_VERSION, Rect, SourceLocation,
+    SurfaceKind, TargetDescriptor, ThreadMessage, exp_f64, frame_normalized_alpha, ln_f64,
+};
+#[cfg(feature = "serde")]
+use lenscore::{
+    CaptureArtifactRef, ControlEndpoint, LensCommand, LensCommandEnvelope, LensCommandPayload,
+    LensCommandResult, LensEvent, LensEventEnvelope, Session, SessionStatus, TreeNodeSnapshot,
 };
 
 fn sample_target(metadata: BTreeMap<String, String>) -> TargetDescriptor {
@@ -1179,12 +1183,14 @@ fn serde_roundtrip_and_metadata_extensibility() {
     let session = Session {
         id: "sess-001".into(),
         title: "Checkout Audit".into(),
-        surface_kind: SurfaceKind::GraphicsUiInlay,
+        surface_kind: SurfaceKind::EmbeddedInlay,
         host_pid: Some(4242),
         url_or_window: "MainWindow".into(),
         status: SessionStatus::Active,
         created_at_ms: 1_000,
         updated_at_ms: 1_500,
+        capabilities: Vec::new(),
+        control_endpoint: None,
     };
 
     let mut ann = sample_annotation(AnnotationStatus::Acknowledged);
@@ -1243,4 +1249,329 @@ fn serde_roundtrip_and_metadata_extensibility() {
     let del_json = mini_json::to_string(&del_env).expect("serialize deleted");
     assert!(del_json.contains("\"type\":\"annotationDeleted\""));
     assert!(del_json.contains("\"annotationId\":\"ann-009\""));
+}
+
+#[test]
+fn surface_kind_and_command_error_code_display() {
+    assert_eq!(SurfaceKind::BlitzDom.as_str(), "blitz-dom");
+    assert_eq!(SurfaceKind::WebDom.as_str(), "web-dom");
+    assert_eq!(SurfaceKind::CustomSurface.as_str(), "custom-surface");
+    assert_eq!(SurfaceKind::EmbeddedInlay.as_str(), "embedded-inlay");
+    assert_eq!(SurfaceKind::Unknown.as_str(), "unknown");
+    assert_eq!(SurfaceKind::CustomSurface.to_string(), "custom-surface");
+    assert_eq!(SurfaceKind::EmbeddedInlay.to_string(), "embedded-inlay");
+    assert_eq!(SurfaceKind::Unknown.to_string(), "unknown");
+
+    let codes = [
+        (LensCommandErrorCode::Unsupported, "unsupported"),
+        (LensCommandErrorCode::NotFound, "not-found"),
+        (LensCommandErrorCode::InvalidParams, "invalid-params"),
+        (LensCommandErrorCode::Busy, "busy"),
+        (LensCommandErrorCode::Timeout, "timeout"),
+        (LensCommandErrorCode::Disconnected, "disconnected"),
+        (LensCommandErrorCode::Internal, "internal"),
+        (LensCommandErrorCode::Unknown, "unknown"),
+    ];
+    for (code, expected) in codes {
+        assert_eq!(code.as_str(), expected);
+        assert_eq!(code.to_string(), expected);
+    }
+
+    let err = LensCommandError::new(LensCommandErrorCode::Busy, "document locked");
+    assert_eq!(err.to_string(), "busy: document locked");
+    let err_obj: &dyn core::error::Error = &err;
+    assert_eq!(err_obj.to_string(), "busy: document locked");
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn forward_compat_surface_kind_and_legacy_session_serde() {
+    // 1. Unknown surfaceKind string deserializes to SurfaceKind::Unknown (forward-safe replay).
+    let unknown_surface: SurfaceKind =
+        mini_json::from_str("\"future-surface\"").expect("deserialize unknown surfaceKind");
+    assert_eq!(unknown_surface, SurfaceKind::Unknown);
+
+    // Known neutral surface kinds roundtrip in camelCase.
+    for kind in [
+        SurfaceKind::BlitzDom,
+        SurfaceKind::WebDom,
+        SurfaceKind::CustomSurface,
+        SurfaceKind::EmbeddedInlay,
+        SurfaceKind::Unknown,
+    ] {
+        let encoded = mini_json::to_string(&kind).expect("serialize surfaceKind");
+        let decoded: SurfaceKind = mini_json::from_str(&encoded).expect("deserialize surfaceKind");
+        assert_eq!(decoded, kind);
+    }
+
+    // 2. Unknown LensCommandErrorCode string deserializes to LensCommandErrorCode::Unknown.
+    let unknown_code: LensCommandErrorCode =
+        mini_json::from_str("\"futureErrorCode\"").expect("deserialize unknown error code");
+    assert_eq!(unknown_code, LensCommandErrorCode::Unknown);
+
+    // 3. Legacy v0.1.1 Session JSON omitting capabilities and controlEndpoint deserializes cleanly.
+    let legacy_session_json = concat!(
+        "{",
+        "\"id\":\"sess-legacy\",",
+        "\"title\":\"Legacy App\",",
+        "\"surfaceKind\":\"blitzDom\",",
+        "\"urlOrWindow\":\"Main\",",
+        "\"status\":\"active\",",
+        "\"createdAtMs\":100,",
+        "\"updatedAtMs\":200",
+        "}"
+    );
+    let legacy: Session =
+        mini_json::from_str(legacy_session_json).expect("deserialize legacy Session");
+    assert_eq!(legacy.id, "sess-legacy");
+    assert_eq!(legacy.surface_kind, SurfaceKind::BlitzDom);
+    assert!(legacy.capabilities.is_empty());
+    assert!(legacy.control_endpoint.is_none());
+
+    // Empty capabilities and None control_endpoint are omitted when serializing.
+    let minimal_json = mini_json::to_string(&legacy).expect("serialize minimal Session");
+    assert!(
+        !minimal_json.contains("\"capabilities\""),
+        "empty capabilities must be omitted: {minimal_json}"
+    );
+    assert!(
+        !minimal_json.contains("\"controlEndpoint\""),
+        "None controlEndpoint must be omitted: {minimal_json}"
+    );
+
+    // 4. Populated capabilities and ControlEndpoint roundtrip intact.
+    let full_session = Session {
+        capabilities: vec!["inspect".into(), "capture".into()],
+        control_endpoint: Some(ControlEndpoint {
+            kind: "blitz-host".into(),
+            address: Some("/tmp/blitz-host/inst-1.sock".into()),
+            instance_id: Some("inst-1".into()),
+            renderer: Some("custom-renderer".into()),
+            pid: Some(9876),
+        }),
+        ..legacy
+    };
+    let full_json = mini_json::to_string(&full_session).expect("serialize full Session");
+    assert!(full_json.contains("\"capabilities\":[\"inspect\",\"capture\"]"));
+    assert!(full_json.contains("\"controlEndpoint\":{"));
+    assert!(full_json.contains("\"instanceId\":\"inst-1\""));
+    let decoded_full: Session =
+        mini_json::from_str(&full_json).expect("deserialize full Session");
+    assert_eq!(decoded_full, full_session);
+
+    // ControlEndpoint with only required `kind` omits optional fields and deserializes cleanly.
+    let sparse_ep = ControlEndpoint {
+        kind: "cdp".into(),
+        address: None,
+        instance_id: None,
+        renderer: None,
+        pid: None,
+    };
+    let sparse_ep_json = mini_json::to_string(&sparse_ep).expect("serialize sparse endpoint");
+    assert_eq!(sparse_ep_json, "{\"kind\":\"cdp\"}");
+    let decoded_ep: ControlEndpoint =
+        mini_json::from_str(&sparse_ep_json).expect("deserialize sparse endpoint");
+    assert_eq!(decoded_ep, sparse_ep);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn command_protocol_serde_roundtrip() {
+    let target = sample_target(BTreeMap::new());
+    let mut child = sample_target(BTreeMap::new());
+    child.node_id = 43;
+    child.tag = "span".into();
+    child.surface_kind = SurfaceKind::CustomSurface;
+
+    // 1. All 6 LensCommand variants wrapped in LensCommandEnvelope roundtrip via mini_json.
+    let commands = vec![
+        LensCommand::InspectTree {
+            root_node_id: Some(1),
+            surface_id: Some("win-main".into()),
+            max_depth: Some(4),
+            max_nodes: Some(256),
+        },
+        LensCommand::InspectTree {
+            root_node_id: None,
+            surface_id: None,
+            max_depth: None,
+            max_nodes: None,
+        },
+        LensCommand::QueryTargets {
+            selector: Some("button.btn-primary".into()),
+            text: Some("Submit".into()),
+            role: Some("button".into()),
+            tag: Some("button".into()),
+            surface_id: Some("win-main".into()),
+            limit: Some(10),
+        },
+        LensCommand::HitTest { x: 140.5, y: 260.25 },
+        LensCommand::Highlight {
+            node_id: Some(42),
+            surface_id: Some("win-main".into()),
+            inlay_slot_id: Some("slot-0".into()),
+        },
+        LensCommand::Highlight {
+            node_id: None,
+            surface_id: None,
+            inlay_slot_id: None,
+        },
+        LensCommand::SelectTarget {
+            node_id: Some(42),
+            surface_id: Some("win-main".into()),
+            inlay_slot_id: None,
+        },
+        LensCommand::Capture {
+            node_id: Some(42),
+            surface_id: Some("win-main".into()),
+            inlay_slot_id: Some("slot-0".into()),
+            clip: Some(Rect::new(10.0, 20.0, 300.0, 200.0)),
+            include_overlay: true,
+        },
+        LensCommand::Capture {
+            node_id: None,
+            surface_id: None,
+            inlay_slot_id: None,
+            clip: None,
+            include_overlay: false,
+        },
+    ];
+
+    for (idx, cmd) in commands.into_iter().enumerate() {
+        let env = LensCommandEnvelope::new(
+            format!("req-{idx}"),
+            "sess-001".into(),
+            10_000 + idx as u64,
+            if idx % 2 == 0 { Some(5_000) } else { None },
+            cmd,
+        );
+        assert_eq!(env.protocol_version, PROTOCOL_VERSION);
+        let encoded = mini_json::to_string(&env).expect("serialize LensCommandEnvelope");
+        assert!(encoded.contains("\"protocolVersion\":1"));
+        assert!(encoded.contains("\"requestId\":"));
+        assert!(encoded.contains("\"type\":"));
+        assert!(encoded.contains("\"payload\":"));
+        let decoded: LensCommandEnvelope =
+            mini_json::from_str(&encoded).expect("deserialize LensCommandEnvelope");
+        assert_eq!(decoded, env);
+    }
+
+    // Verify camelCase tag and field naming on Capture.
+    let capture_env = LensCommandEnvelope::new(
+        "req-cap".into(),
+        "sess-001".into(),
+        12_345,
+        Some(8_000),
+        LensCommand::Capture {
+            node_id: Some(42),
+            surface_id: None,
+            inlay_slot_id: Some("slot-1".into()),
+            clip: None,
+            include_overlay: false,
+        },
+    );
+    let capture_json = mini_json::to_string(&capture_env).expect("serialize capture command");
+    assert!(capture_json.contains("\"type\":\"capture\""));
+    assert!(capture_json.contains("\"nodeId\":42"));
+    assert!(capture_json.contains("\"inlaySlotId\":\"slot-1\""));
+    assert!(
+        !capture_json.contains("\"includeOverlay\""),
+        "default false includeOverlay should be omitted: {capture_json}"
+    );
+
+    // 2. All 6 LensCommandPayload variants wrapped in LensCommandResult::ok roundtrip via mini_json.
+    let artifact = CaptureArtifactRef {
+        artifact_id: "art-1700000000-1-abcd".into(),
+        file_path: "/tmp/lens-hub/artifacts/art-1700000000-1-abcd.png".into(),
+        width: 1280,
+        height: 720,
+        bytes: 48_192,
+    };
+    let artifact_json = mini_json::to_string(&artifact).expect("serialize CaptureArtifactRef");
+    assert!(artifact_json.contains("\"artifactId\":\"art-1700000000-1-abcd\""));
+    assert!(artifact_json.contains("\"filePath\":"));
+    let decoded_artifact: CaptureArtifactRef =
+        mini_json::from_str(&artifact_json).expect("deserialize CaptureArtifactRef");
+    assert_eq!(decoded_artifact, artifact);
+
+    let tree_root = TreeNodeSnapshot::new(
+        target.clone(),
+        vec![TreeNodeSnapshot::new(child.clone(), Vec::new())],
+    );
+
+    let payloads = vec![
+        LensCommandPayload::Tree {
+            roots: vec![tree_root],
+            truncated: true,
+        },
+        LensCommandPayload::Tree {
+            roots: Vec::new(),
+            truncated: false,
+        },
+        LensCommandPayload::Targets {
+            targets: vec![target.clone(), child],
+        },
+        LensCommandPayload::Hit {
+            target: Some(target.clone()),
+        },
+        LensCommandPayload::Hit { target: None },
+        LensCommandPayload::Highlight {
+            target: Some(target.clone()),
+        },
+        LensCommandPayload::Highlight { target: None },
+        LensCommandPayload::Selection {
+            target: Some(target),
+        },
+        LensCommandPayload::Selection { target: None },
+        LensCommandPayload::Capture(artifact),
+    ];
+
+    for (idx, payload) in payloads.into_iter().enumerate() {
+        let res = LensCommandResult::ok(
+            format!("req-ok-{idx}"),
+            "sess-001".into(),
+            20_000 + idx as u64,
+            payload,
+        );
+        assert!(res.ok);
+        assert_eq!(res.protocol_version, PROTOCOL_VERSION);
+        assert!(res.payload.is_some());
+        assert!(res.error.is_none());
+
+        let encoded = mini_json::to_string(&res).expect("serialize LensCommandResult::ok");
+        assert!(encoded.contains("\"ok\":true"));
+        assert!(!encoded.contains("\"error\""));
+        let decoded: LensCommandResult =
+            mini_json::from_str(&encoded).expect("deserialize LensCommandResult::ok");
+        assert_eq!(decoded, res);
+    }
+
+    // 3. LensCommandResult::err roundtrips cleanly for every LensCommandErrorCode.
+    for code in [
+        LensCommandErrorCode::Unsupported,
+        LensCommandErrorCode::NotFound,
+        LensCommandErrorCode::InvalidParams,
+        LensCommandErrorCode::Busy,
+        LensCommandErrorCode::Timeout,
+        LensCommandErrorCode::Disconnected,
+        LensCommandErrorCode::Internal,
+        LensCommandErrorCode::Unknown,
+    ] {
+        let res = LensCommandResult::err(
+            "req-err".into(),
+            "sess-001".into(),
+            30_000,
+            LensCommandError::new(code, format!("failed: {code}")),
+        );
+        assert!(!res.ok);
+        assert!(res.payload.is_none());
+        assert!(res.error.is_some());
+
+        let encoded = mini_json::to_string(&res).expect("serialize LensCommandResult::err");
+        assert!(encoded.contains("\"ok\":false"));
+        assert!(!encoded.contains("\"payload\""));
+        let decoded: LensCommandResult =
+            mini_json::from_str(&encoded).expect("deserialize LensCommandResult::err");
+        assert_eq!(decoded, res);
+    }
 }
