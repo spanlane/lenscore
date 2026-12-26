@@ -1,6 +1,6 @@
 [package]
 name = "lenscore"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Renderer-agnostic, no_std core protocol, target descriptors, animated bounds, and annotation state machine for SpanLane Lens."
